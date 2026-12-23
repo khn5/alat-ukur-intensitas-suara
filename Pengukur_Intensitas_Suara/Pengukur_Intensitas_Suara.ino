@@ -1,110 +1,84 @@
-#include "arduino_secrets.h"
-
 #include <Wire.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+#include <hd44780.h>
+#include <hd44780ioClass/hd44780_I2Cexp.h>
 
-// Konfigurasi Layar OLED
-#define SCREEN_WIDTH 128
-#define SCREEN_HEIGHT 64
-#define OLED_RESET -1
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+// Inisialisasi LCD 16x2 I2C (Deteksi otomatis alamat 0x27 / 0x3F)
+hd44780_I2Cexp lcd;
 
-// Konfigurasi Pin Sensor Suara
-const int MIC_PIN = 34;             // Pin Analog ESP32
-const int SAMPLE_WINDOW = 50;       // Jendela waktu sampling dalam milidetik (50ms)
+// --- KONFIGURASI PIN & KALIBRASI ---
+const int MIC_PIN = 34;
+const int SAMPLE_WINDOW = 50; // Window sampling 50 ms (Mode FAST)
 
-// Variabel Moving Average Filter (Penghalus Angka)
-const int NUM_READINGS = 10;
-float readings[NUM_READINGS];
-int readIndex = 0;
-float total = 0;
-float averageDB = 0;
+// Ubah angka ini jika pembacaan masih selisih dengan Sound Level Meter standar
+// Contoh: Jika SLM terbaca 65.0 dBA dan alatmu 60.0 dBA, ubah menjadi 43.0
+const float CALIBRATION_OFFSET = 38.0; 
 
 void setup() {
   Serial.begin(115200);
+  Wire.begin(21, 22); // SDA = GPIO 21, SCL = GPIO 22
 
-  // Inisialisasi I2C (SDA = GPIO 21, SCL = GPIO 22)
-  Wire.begin(21, 22);
-
-  // Inisialisasi OLED (Alamat I2C umum: 0x3C)
-  if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
-    Serial.println(F("Gagal menemukan Layar OLED SSD1306!"));
-    for(;;); // Hentikan program jika OLED tidak terdeteksi
+  int status = lcd.begin(16, 2);
+  if (status) {
+    Serial.println("LCD I2C tidak terdeteksi. Periksa kabel SDA, SCL, dan daya!");
+    while (1);
   }
 
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
+  lcd.backlight();
 
-  // Inisialisasi array penampung smoothing
-  for (int i = 0; i < NUM_READINGS; i++) {
-    readings[i] = 0;
-  }
+  // Tampilan awal saat sakelar dinyalakan
+  lcd.setCursor(0, 0);
+  lcd.print(" SMART  SENSOR  ");
+  lcd.setCursor(0, 1);
+  lcd.print("  SOUND  METER  ");
+  delay(2000);
+  lcd.clear();
+
+  // Elemen statis baris 1 (Range & Mode respons)
+  lcd.setCursor(0, 0);
+  lcd.print("30   FAST    130");
 }
 
 void loop() {
   unsigned long startMillis = millis();
   unsigned int signalMax = 0;
-  unsigned int signalMin = 4095; // ADC ESP32 adalah 12-bit (0 - 4095)
+  unsigned int signalMin = 4095;
 
-  // 1. Sampling Sinyal Gelombang Suara (Peak-to-Peak)
+  // Sampling sinyal gelombang suara selama 50 ms
   while (millis() - startMillis < SAMPLE_WINDOW) {
-    int sample = analogRead(MIC_PIN);
-    if (sample < 4095) { 
-      if (sample > signalMax) {
-        signalMax = sample; // Mencari titik tertinggi gelombang
-      }
-      if (sample < signalMin) {
-        signalMin = sample; // Mencari titik terendah gelombang
-      }
-    }
+    int rawValue = analogRead(MIC_PIN);
+    if (rawValue > signalMax) signalMax = rawValue;
+    if (rawValue < signalMin) signalMin = rawValue;
   }
 
-  // 2. Hitung Amplitudo Tegangan (Peak-to-Peak Voltage)
+  // Konversi nilai ADC Peak-to-Peak ke Tegangan (Volt)
   unsigned int peakToPeak = signalMax - signalMin;
-  float volts = (peakToPeak * 3.3) / 4095.0; // Konversi nilai ADC ke Volt
+  float volts = (peakToPeak * 3.3) / 4095.0;
+  if (volts < 0.002) volts = 0.002;
 
-  // 3. Konversi Tegangan ke Desibel (dB)
-  // Catatan: Nilai offset (+15.0) adalah estimasi awal.
-  // Sesuaikan nilai offset ini saat kalibrasi dengan Sound Level Meter lab.
-  float db = 20 * log10(volts / 0.002) + 15.0; 
-  if (db < 30.0) db = 30.0; // Batas minimal kebisingan ruangan hening
+  // Konversi Tegangan ke Taraf Intensitas (dBA)
+  float db = 33.0 * log10(volts / 0.2) + CALIBRATION_OFFSET;
 
-  // 4. Proses Moving Average Filter
-  total = total - readings[readIndex];
-  readings[readIndex] = db;
-  total = total + readings[readIndex];
-  readIndex = (readIndex + 1) % NUM_READINGS;
-  averageDB = total / NUM_READINGS;
+  // Batasi rentang tampilan agar sesuai spesifikasi SLM (30 - 130 dBA)
+  if (db < 30.0) db = 30.0;
+  if (db > 130.0) db = 130.0;
 
-  // 5. Output ke Serial Monitor (Bisa dibuka di Serial Plotter untuk grafik)
+  // Cetak ke Serial Monitor (berguna saat proses kalibrasi dengan laptop)
   Serial.print("Vpp: ");
-  Serial.print(volts);
-  Serial.print(" V | Intensitas: ");
-  Serial.print(averageDB);
-  Serial.println(" dB");
+  Serial.print(volts, 3);
+  Serial.print(" V | TI: ");
+  Serial.print(db, 1);
+  Serial.println(" dBA");
 
-  // 6. Tampilkan ke Layar OLED
-  display.clearDisplay();
+  // Tampilkan nilai real-time di Baris 2 LCD
+  lcd.setCursor(0, 1);
+  lcd.print("    "); // 4 spasi margin kiri
 
-  // Judul
-  display.setTextSize(1);
-  display.setCursor(0, 0);
-  display.println("PENGUKUR SUARA ESP32");
-  display.drawLine(0, 11, 128, 11, SSD1306_WHITE);
+  if (db < 100.0) {
+    lcd.print(" "); // Menjaga posisi angka tetap rata kanan
+  }
 
-  // Angka Desibel Utama
-  display.setTextSize(2);
-  display.setCursor(10, 22);
-  display.print(averageDB, 1);
-  display.setTextSize(1);
-  display.print(" dB");
+  lcd.print(db, 1);
+  lcd.print(" dBA   ");
 
-  // Graphic Progress Bar (Visualisasi Intensitas)
-  int barWidth = map(averageDB, 30, 100, 0, 128);
-  barWidth = constrain(barWidth, 0, 128);
-  display.drawRect(0, 50, 128, 12, SSD1306_WHITE);
-  display.fillRect(0, 50, barWidth, 12, SSD1306_WHITE);
-
-  display.display();
+  delay(150);
 }
